@@ -1,9 +1,14 @@
+import numpy as np
 import pytest
 
 import gdsfactory as gf
 from gdsfactory.port import Port
 from gdsfactory.routing.utils import RouteWarning
-from gdsfactory.routing.validation import is_invalid_bundle_topology, make_error_traces
+from gdsfactory.routing.validation import (
+    _any_intersection,
+    is_invalid_bundle_topology,
+    make_error_traces,
+)
 
 
 def test_make_error_traces() -> None:
@@ -93,3 +98,44 @@ def test_is_invalid_bundle_topology() -> None:
         Port(name="p4", orientation=180 + 1e-11, center=(10, 10), width=0.5, layer=1),
     ]
     assert not is_invalid_bundle_topology(p1, p2)
+
+
+def test_any_intersection_python_matches_array_input() -> None:
+    center_pairs = [
+        ((0.0, 0.0), (10.0, 10.0)),
+        ((0.0, 10.0), (10.0, 0.0)),
+        ((0.0, 20.0), (10.0, 20.0)),
+    ]
+    center_pairs_array = np.array(center_pairs, dtype=np.float64)
+
+    assert _any_intersection(center_pairs, use_numba=False)
+    assert _any_intersection(center_pairs_array, use_numba=False)
+
+
+def test_any_intersection_numba_matches_python() -> None:
+    pytest.importorskip("numba")
+
+    center_pairs = np.array(
+        [
+            ((0.0, 0.0), (100.0, 0.0)),
+            ((0.0, 1.0), (100.0, 1.0)),
+            ((0.0, 2.0), (100.0, 2.0)),
+            ((0.0, 3.0), (100.0, 3.0)),
+        ],
+        dtype=np.float64,
+    )
+    crossing_pairs = np.array(
+        [
+            ((0.0, 0.0), (100.0, 100.0)),
+            ((0.0, 100.0), (100.0, 0.0)),
+            ((0.0, 20.0), (100.0, 20.0)),
+        ],
+        dtype=np.float64,
+    )
+
+    assert _any_intersection(center_pairs, use_numba=True) == _any_intersection(
+        center_pairs, use_numba=False
+    )
+    assert _any_intersection(crossing_pairs, use_numba=True) == _any_intersection(
+        crossing_pairs, use_numba=False
+    )

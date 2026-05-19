@@ -1,4 +1,6 @@
 import math
+from collections.abc import Callable
+from functools import lru_cache
 from warnings import warn
 
 import numpy as np
@@ -7,6 +9,72 @@ import gdsfactory as gf
 from gdsfactory.config import CONF
 from gdsfactory.port import Port
 from gdsfactory.routing.utils import RouteWarning
+
+
+def _segment_intersects_fast_impl(
+    a1x: float,
+    a1y: float,
+    a2x: float,
+    a2y: float,
+    b1x: float,
+    b1y: float,
+    b2x: float,
+    b2y: float,
+) -> bool:
+    ccw1 = (b2y - a1y) * (b1x - a1x) > (b1y - a1y) * (b2x - a1x)
+    ccw2 = (b2y - a2y) * (b1x - a2x) > (b1y - a2y) * (b2x - a2x)
+    ccw3 = (b1y - a1y) * (a2x - a1x) > (a2y - a1y) * (b1x - a1x)
+    ccw4 = (b2y - a1y) * (a2x - a1x) > (a2y - a1y) * (b2x - a1x)
+    return ccw1 != ccw2 and ccw3 != ccw4
+
+
+def _any_intersection_numba_impl(center_pairs: np.ndarray) -> bool:
+    n = center_pairs.shape[0]
+    for i in range(n):
+        a1x = center_pairs[i, 0, 0]
+        a1y = center_pairs[i, 0, 1]
+        a2x = center_pairs[i, 1, 0]
+        a2y = center_pairs[i, 1, 1]
+        for j in range(i + 1, n):
+            b1x = center_pairs[j, 0, 0]
+            b1y = center_pairs[j, 0, 1]
+            b2x = center_pairs[j, 1, 0]
+            b2y = center_pairs[j, 1, 1]
+            ccw1 = (b2y - a1y) * (b1x - a1x) > (b1y - a1y) * (b2x - a1x)
+            ccw2 = (b2y - a2y) * (b1x - a2x) > (b1y - a2y) * (b2x - a2x)
+            ccw3 = (b1y - a1y) * (a2x - a1x) > (a2y - a1y) * (b1x - a1x)
+            ccw4 = (b2y - a1y) * (a2x - a1x) > (a2y - a1y) * (b2x - a1x)
+            if ccw1 != ccw2 and ccw3 != ccw4:
+                return True
+    return False
+
+
+@lru_cache(maxsize=1)
+def _get_validation_numba_kernel() -> Callable[[np.ndarray], bool] | None:
+    try:
+        from numba import njit
+    except ImportError:
+        return None
+
+    try:
+        return njit(cache=True)(_any_intersection_numba_impl)
+    except Exception:
+        return None
+
+
+def _center_pairs_to_array(
+    center_pairs: list[tuple[tuple[float, float], tuple[float, float]]] | np.ndarray,
+) -> np.ndarray:
+    if isinstance(center_pairs, np.ndarray):
+        return np.asarray(center_pairs, dtype=np.float64)
+
+    center_pairs_array = np.empty((len(center_pairs), 2, 2), dtype=np.float64)
+    for index, (c1, c2) in enumerate(center_pairs):
+        center_pairs_array[index, 0, 0] = c1[0]
+        center_pairs_array[index, 0, 1] = c1[1]
+        center_pairs_array[index, 1, 0] = c2[0]
+        center_pairs_array[index, 1, 1] = c2[1]
+    return center_pairs_array
 
 
 def make_error_traces(
@@ -52,12 +120,10 @@ def is_invalid_bundle_topology(ports1: list[Port], ports2: list[Port]) -> bool:
         return False
 
     ports_facing: list[float] = []
-    center_pairs: list[
-        tuple[tuple[float, float], tuple[float, float]]
-    ] = []  # for intersection checking
+    center_pairs = np.empty((len(ports1), 2, 2), dtype=np.float64)
 
     # Precompute all necessary quantities
-    for p1, p2 in zip(ports1, ports2, strict=False):
+    for index, (p1, p2) in enumerate(zip(ports1, ports2, strict=False)):
         c1: tuple[float, float] = p1.center
         c2: tuple[float, float] = p2.center
 
@@ -74,7 +140,10 @@ def is_invalid_bundle_topology(ports1: list[Port], ports2: list[Port]) -> bool:
         dot2: float = -(dx * dx_p2 + dy * dy_p2)
         ports_facing.append(dot1 * dot2)
 
-        center_pairs.append((c1, c2))
+        center_pairs[index, 0, 0] = c1[0]
+        center_pairs[index, 0, 1] = c1[1]
+        center_pairs[index, 1, 0] = c2[0]
+        center_pairs[index, 1, 1] = c2[1]
 
     has_intersections: bool = _any_intersection(center_pairs)
 
@@ -90,25 +159,36 @@ def _segment_intersects_fast(
     b2: tuple[float, float],
 ) -> bool:
     """Fast check if 2 segments intersect (excluding colinear cases)."""
+    return _segment_intersects_fast_impl(
+        a1[0], a1[1], a2[0], a2[1], b1[0], b1[1], b2[0], b2[1]
+    )
 
-    def ccw(
-        p1: tuple[float, float], p2: tuple[float, float], p3: tuple[float, float]
-    ) -> bool:
-        # Counter-clockwise test
-        return (p3[1] - p1[1]) * (p2[0] - p1[0]) > (p2[1] - p1[1]) * (p3[0] - p1[0])
 
-    return ccw(a1, b1, b2) != ccw(a2, b1, b2) and ccw(a1, a2, b1) != ccw(a1, a2, b2)
+def _any_intersection_python(center_pairs: np.ndarray) -> bool:
+    n: int = len(center_pairs)
+    for i in range(n):
+        a1 = center_pairs[i, 0]
+        a2 = center_pairs[i, 1]
+        for j in range(i + 1, n):
+            b1 = center_pairs[j, 0]
+            b2 = center_pairs[j, 1]
+            if _segment_intersects_fast_impl(
+                a1[0], a1[1], a2[0], a2[1], b1[0], b1[1], b2[0], b2[1]
+            ):
+                return True
+    return False
 
 
 def _any_intersection(
-    center_pairs: list[tuple[tuple[float, float], tuple[float, float]]],
+    center_pairs: list[tuple[tuple[float, float], tuple[float, float]]] | np.ndarray,
+    use_numba: bool | None = None,
 ) -> bool:
     """Returns True if any of the lines intersect (O(n^2), fast for moderate n)."""
-    n: int = len(center_pairs)
-    for i in range(n):
-        a1, a2 = center_pairs[i]
-        for j in range(i + 1, n):
-            b1, b2 = center_pairs[j]
-            if _segment_intersects_fast(a1, a2, b1, b2):
-                return True
-    return False
+    center_pairs_array = _center_pairs_to_array(center_pairs)
+
+    if use_numba is not False:
+        kernel = _get_validation_numba_kernel()
+        if kernel is not None:
+            return bool(kernel(center_pairs_array))
+
+    return _any_intersection_python(center_pairs_array)

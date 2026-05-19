@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
+from itertools import pairwise
 from typing import Any, cast
 
 import klayout.dbcore as kdb
@@ -103,16 +104,16 @@ def _generate_grid(
     _b1 = float(bbox[0][1]) - max(distance, resolution)
     _b2 = float(bbox[1][1]) + max(distance, resolution)
 
-    _a = np.linspace(_a1, _a2, int((_a2 - _a1) / resolution), endpoint=True)
-
-    _b = np.linspace(_b1, _b2, int((_b2 - _b1) / resolution), endpoint=True)
-
-    x, y = np.meshgrid(_a, _b)  # discretize component space
-    x, y = x[0], y[:, 0]  # weed out copies
+    x = np.round(
+        np.linspace(_a1, _a2, int((_a2 - _a1) / resolution), endpoint=True), 3
+    )
+    y = np.round(
+        np.linspace(_b1, _b2, int((_b2 - _b1) / resolution), endpoint=True), 3
+    )
     assert isinstance(x, np.ndarray)
     assert isinstance(y, np.ndarray)
     grid = np.zeros(
-        (len(x), len(y))
+        (len(x), len(y)), dtype=np.uint8
     )  # mapping from gdsfactory's x-, y- coordinate to grid vertex
 
     # assign 1 for obstacles
@@ -137,11 +138,32 @@ def _generate_grid(
                     ymax = np.abs(y - bbox_array_float[1][1] - distance).argmin()
                     grid[xmin:xmax, ymin:ymax] = 1
 
-    return np.round(grid, 3), np.round(x, 3), np.round(y, 3)
+    return grid, x, y
+
+
+def _closest_node(
+    nodes: Sequence[tuple[int, int]], target: tuple[int, int]
+) -> tuple[int, int]:
+    tx, ty = target
+    best_node = nodes[0]
+    best_dist = (best_node[0] - tx) ** 2 + (best_node[1] - ty) ** 2
+
+    for node in nodes[1:]:
+        dist = (node[0] - tx) ** 2 + (node[1] - ty) ** 2
+        if dist < best_dist:
+            best_dist = dist
+            best_node = node
+
+    return best_node
 
 
 def simplify_path(waypoints: Coordinates, tolerance: float) -> list[Coordinate]:
-    """Simplifies a list of waypoints using the Douglas-Peucker algorithm.
+    """Simplifies a list of waypoints.
+
+    A* routes in this module are generated on a Manhattan grid, so the common
+    case is an axis-aligned walk where simplification only needs to keep turn
+    points. That fast path avoids the much heavier Shapely simplify call.
+    For non-Manhattan inputs, this falls back to Douglas-Peucker via Shapely.
 
     Args:
         waypoints: List of waypoints as coordinate pairs (x, y).
@@ -150,6 +172,40 @@ def simplify_path(waypoints: Coordinates, tolerance: float) -> list[Coordinate]:
     Returns:
         List of simplified waypoints.
     """
+    if len(waypoints) <= 2:
+        return list(waypoints)
+
+    axis_aligned = True
+    for (x0, y0), (x1, y1) in pairwise(waypoints):
+        if not (np.isclose(x0, x1) or np.isclose(y0, y1)):
+            axis_aligned = False
+            break
+
+    if axis_aligned:
+        simplified = [waypoints[0]]
+        prev_dx = waypoints[1][0] - waypoints[0][0]
+        prev_dy = waypoints[1][1] - waypoints[0][1]
+        prev_direction = (
+            (1 if prev_dx >= 0 else -1, 0)
+            if abs(prev_dx) >= abs(prev_dy)
+            else (0, 1 if prev_dy >= 0 else -1)
+        )
+
+        for index in range(1, len(waypoints) - 1):
+            dx = waypoints[index + 1][0] - waypoints[index][0]
+            dy = waypoints[index + 1][1] - waypoints[index][1]
+            direction = (
+                (1 if dx >= 0 else -1, 0)
+                if abs(dx) >= abs(dy)
+                else (0, 1 if dy >= 0 else -1)
+            )
+            if direction != prev_direction:
+                simplified.append(waypoints[index])
+                prev_direction = direction
+
+        simplified.append(waypoints[-1])
+        return simplified
+
     line = LineString(waypoints)
     simplified_line = line.simplify(tolerance, preserve_topology=False)
     return list(simplified_line.coords)
@@ -201,14 +257,9 @@ def route_astar_single(
     assert end_node is not None, "end_node must not be None"
 
     # Find the indices of the closest valid nodes
-    start_node = min(
-        G.nodes,
-        key=lambda node: float(np.linalg.norm(np.array(node) - np.array(start_node))),
-    )
-    end_node = min(
-        G.nodes,
-        key=lambda node: float(np.linalg.norm(np.array(node) - np.array(end_node))),
-    )
+    nodes = list(G.nodes)
+    start_node = _closest_node(nodes, start_node)
+    end_node = _closest_node(nodes, end_node)
 
     path = nx.astar_path(G, start_node, end_node)  # Find shortest path
 
